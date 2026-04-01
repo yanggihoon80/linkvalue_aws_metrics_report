@@ -1,4 +1,4 @@
-# AWS Monitoring Weekly Report
+# AWS Monitoring Report
 
 AWS 리소스 메트릭과 ECS 로그를 수집해 리포트를 생성하는 스크립트 모음입니다.
 
