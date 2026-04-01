@@ -18,6 +18,22 @@ if [[ -f "${SCRIPT_DIR}/.aws/config" ]]; then
   export AWS_CONFIG_FILE="${SCRIPT_DIR}/.aws/config"
 fi
 
+# Git Bash on Windows can rewrite arguments that start with "/" into Windows paths.
+# Disable that behavior so AWS CLI parameters like log groups "/ecs/..." stay intact.
+# For AWS credential/config files, pass native Windows paths to aws.exe.
+case "${OSTYPE:-}" in
+  msys*|cygwin*)
+    export MSYS_NO_PATHCONV=1
+    export MSYS2_ARG_CONV_EXCL='*'
+    if [[ -f "${SCRIPT_DIR}/.aws/credentials" ]]; then
+      export AWS_SHARED_CREDENTIALS_FILE="$(cygpath -w "${SCRIPT_DIR}/.aws/credentials")"
+    fi
+    if [[ -f "${SCRIPT_DIR}/.aws/config" ]]; then
+      export AWS_CONFIG_FILE="$(cygpath -w "${SCRIPT_DIR}/.aws/config")"
+    fi
+    ;;
+esac
+
 bootstrap_path() {
   local candidates=(
     "${SCRIPT_DIR}/.tools/jq"
@@ -78,7 +94,6 @@ require_command() {
 
 require_command aws
 require_command jq
-require_command python3
 
 : > "${STATUS_LOG}"
 echo "timestamp,service,resource_type,resource_id,metric,stat,value,unit" > "${GRAFANA_CSV}"
@@ -166,13 +181,31 @@ JSON
 }
 
 iso_to_epoch_utc() {
-  python3 - "$1" <<'PY'
+  local iso_ts="$1"
+
+  if date -u -d "$iso_ts" +%s >/dev/null 2>&1; then
+    date -u -d "$iso_ts" +%s
+    return 0
+  fi
+
+  if command -v python3 >/dev/null 2>&1; then
+    python3 - "$iso_ts" <<'PY'
 import sys
 from datetime import datetime, timezone
 s = sys.argv[1]
 dt = datetime.strptime(s, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
 print(int(dt.timestamp()))
 PY
+    return 0
+  fi
+
+  if command -v powershell.exe >/dev/null 2>&1; then
+    powershell.exe -NoProfile -Command "$ts = [DateTimeOffset]::ParseExact($args[0], 'yyyy-MM-ddTHH:mm:ssZ', [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::AssumeUniversal); $ts.ToUnixTimeSeconds()" --% "$iso_ts" | tr -d '\r'
+    return 0
+  fi
+
+  echo '[FATAL] failed to convert ISO timestamp to epoch seconds' >&2
+  return 1
 }
 
 sanitize_name() {
@@ -310,7 +343,9 @@ collect_ecs_service_logs() {
       echo "| ${cluster_name} | ${service_name} | ${container_name} | ${log_group} | Failed | 0 | 0 | 0 | $(basename "$outfile") |" >> "$ECS_LOG_INDEX_MD"
       warn "ECS logs failed: ${cluster_name}/${service_name}/${container_name}"
     fi
-  done <<< "$containers_json"
+  done <<< "$containers_json" || true
+
+  return 0
 }
 
 log "REGION=${REGION}"
@@ -325,21 +360,21 @@ aws ec2 describe-instances \
   --output json > "${RAW_DIR}/ec2_inventory.json"
 
 mapfile -t EC2_IDS < <(
-  jq -r '.Reservations[]?.Instances[]?.InstanceId' "${RAW_DIR}/ec2_inventory.json"
+  jq -r '.Reservations[]?.Instances[]?.InstanceId' "${RAW_DIR}/ec2_inventory.json" | tr -d '\r'
 )
 
 log "Discover ECS"
 aws ecs list-clusters --region "$REGION" --output json > "${RAW_DIR}/ecs_clusters.json"
 
 mapfile -t ECS_CLUSTERS < <(
-  jq -r '.clusterArns[]?' "${RAW_DIR}/ecs_clusters.json"
+  jq -r '.clusterArns[]?' "${RAW_DIR}/ecs_clusters.json" | tr -d '\r'
 )
 
 log "Discover RDS"
 aws rds describe-db-instances --region "$REGION" --output json > "${RAW_DIR}/rds_inventory.json"
 
 mapfile -t RDS_IDS < <(
-  jq -r '.DBInstances[]?.DBInstanceIdentifier' "${RAW_DIR}/rds_inventory.json"
+  jq -r '.DBInstances[]?.DBInstanceIdentifier' "${RAW_DIR}/rds_inventory.json" | tr -d '\r'
 )
 
 log "Discover ALB"
@@ -350,7 +385,7 @@ else
 fi
 
 mapfile -t ALB_DIMS < <(
-  jq -r '.LoadBalancers[]? | select(.Type=="application") | .LoadBalancerArn | split("loadbalancer/")[1]' "${RAW_DIR}/elbv2_load_balancers.json"
+  jq -r '.LoadBalancers[]? | select(.Type=="application") | .LoadBalancerArn | split("loadbalancer/")[1]' "${RAW_DIR}/elbv2_load_balancers.json" | tr -d '\r'
 )
 
 {
@@ -431,7 +466,7 @@ else
       --output json > "${RAW_DIR}/${CLUSTER_NAME}_services.json"
 
     mapfile -t SERVICES < <(
-      jq -r '.serviceArns[]?' "${RAW_DIR}/${CLUSTER_NAME}_services.json"
+      jq -r '.serviceArns[]?' "${RAW_DIR}/${CLUSTER_NAME}_services.json" | tr -d '\r'
     )
 
     if [ ${#SERVICES[@]} -eq 0 ]; then
@@ -582,7 +617,7 @@ else
     CLUSTER_NAME="${CLUSTER_ARN##*/}"
 
     mapfile -t SERVICES < <(
-      jq -r '.serviceArns[]?' "${RAW_DIR}/${CLUSTER_NAME}_services.json"
+      jq -r '.serviceArns[]?' "${RAW_DIR}/${CLUSTER_NAME}_services.json" | tr -d '\r'
     )
 
     for SVC_ARN in "${SERVICES[@]}"; do
